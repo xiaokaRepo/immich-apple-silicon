@@ -39,20 +39,23 @@ static int ort_intra_op_threads(void) {
 // bottleneck (measured ~14x slower than the mlx default-model path on
 // the same machine, and slower than the Python venv fallback's MPS
 // path for the same model).
-static OrtSessionOptions *cpu_options(void) {
-    OrtSessionOptions *opts = NULL;
-    if (g->CreateSessionOptions(&opts)) return NULL;
-    g->SetIntraOpNumThreads(opts, ort_intra_op_threads());
-    g->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL);
-    return opts;
-}
-
 // Logs and releases a failed status; true if there was one.
 static int failed(OrtStatus *st, const char *what) {
     if (!st) return 0;
     fprintf(stderr, "[native-ml] %s: %s\n", what, g->GetErrorMessage(st));
     g->ReleaseStatus(st);
     return 1;
+}
+
+static OrtSessionOptions *cpu_options(void) {
+    OrtSessionOptions *opts = NULL;
+    if (failed(g->CreateSessionOptions(&opts), "CreateSessionOptions")) return NULL;
+    if (failed(g->SetIntraOpNumThreads(opts, ort_intra_op_threads()), "SetIntraOpNumThreads") ||
+        failed(g->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL), "SetSessionGraphOptimizationLevel")) {
+        g->ReleaseSessionOptions(opts);
+        return NULL;
+    }
+    return opts;
 }
 
 // coreml_cache: NULL keeps the session on the CPU. Otherwise the CoreML provider
@@ -90,10 +93,10 @@ static void *load(const char *model_path, const char *coreml_cache, int *used_co
     }
     if (failed(st, "onnxruntime could not load the model")) goto fail;
     if (used_coreml) *used_coreml = coreml;
-    OrtAllocator *alloc;
-    g->GetAllocatorWithDefaultOptions(&alloc);
-    g->SessionGetInputName(h->session, 0, alloc, &h->in_name);
-    g->SessionGetOutputName(h->session, 0, alloc, &h->out_name);
+    OrtAllocator *alloc = NULL;
+    if (failed(g->GetAllocatorWithDefaultOptions(&alloc), "GetAllocatorWithDefaultOptions")) goto fail;
+    if (failed(g->SessionGetInputName(h->session, 0, alloc, &h->in_name), "SessionGetInputName")) goto fail;
+    if (failed(g->SessionGetOutputName(h->session, 0, alloc, &h->out_name), "SessionGetOutputName")) goto fail;
     return h;
 fail:
     ort_free(h);
@@ -114,16 +117,17 @@ int ort_run(void *handle, const float *input, int64_t *shape, int ndim,
     if (!h || !g) return -1;
 
     OrtMemoryInfo *mem = NULL;
-    g->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem);
+    if (failed(g->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem), "CreateCpuMemoryInfo") || !mem)
+        return -1;
 
     size_t n = 1;
     for (int i = 0; i < ndim; i++) n *= (size_t)shape[i];
 
     OrtValue *in_t = NULL;
-    if (g->CreateTensorWithDataAsOrtValue(mem, (void *)input, n * sizeof(float), shape,
-                                          (size_t)ndim, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                                          &in_t) || !in_t) {
-        if (mem) g->ReleaseMemoryInfo(mem);
+    if (failed(g->CreateTensorWithDataAsOrtValue(mem, (void *)input, n * sizeof(float), shape,
+                                                 (size_t)ndim, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                                 &in_t), "CreateTensorWithDataAsOrtValue") || !in_t) {
+        g->ReleaseMemoryInfo(mem);
         return -1;
     }
 
@@ -134,19 +138,19 @@ int ort_run(void *handle, const float *input, int64_t *shape, int ndim,
                            out_names, 1, &out_t);
 
     int count = -1;
-    if (!st && out_t) {
+    if (!failed(st, "ort_run") && out_t) {
         OrtTensorTypeAndShapeInfo *info = NULL;
-        g->GetTensorTypeAndShape(out_t, &info);
         size_t c = 0;
-        g->GetTensorShapeElementCount(info, &c);
         float *od = NULL;
-        g->GetTensorMutableData(out_t, (void **)&od);
-        count = (int)c;
-        if (count > max_out) count = max_out;
-        memcpy(output, od, (size_t)count * sizeof(float));
-        g->ReleaseTensorTypeAndShapeInfo(info);
-    } else if (st) {
-        g->ReleaseStatus(st);
+        if (!failed(g->GetTensorTypeAndShape(out_t, &info), "GetTensorTypeAndShape") && info) {
+            if (!failed(g->GetTensorShapeElementCount(info, &c), "GetTensorShapeElementCount") &&
+                !failed(g->GetTensorMutableData(out_t, (void **)&od), "GetTensorMutableData") && od) {
+                count = (int)c;
+                if (count > max_out) count = max_out;
+                memcpy(output, od, (size_t)count * sizeof(float));
+            }
+            g->ReleaseTensorTypeAndShapeInfo(info);
+        }
     }
 
     if (in_t) g->ReleaseValue(in_t);
@@ -172,10 +176,14 @@ int ort_run_multi(void *handle, int n_inputs, const void **datas,
     if (!h || !g || n_inputs < 1 || n_inputs > 8) return -1;
 
     OrtMemoryInfo *mem = NULL;
-    g->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem);
+    if (failed(g->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem), "CreateCpuMemoryInfo") || !mem)
+        return -1;
 
-    OrtAllocator *alloc;
-    g->GetAllocatorWithDefaultOptions(&alloc);
+    OrtAllocator *alloc = NULL;
+    if (failed(g->GetAllocatorWithDefaultOptions(&alloc), "GetAllocatorWithDefaultOptions") || !alloc) {
+        g->ReleaseMemoryInfo(mem);
+        return -1;
+    }
 
     // Bind values to the session's inputs in declaration order.
     const char *names[8];
@@ -184,14 +192,17 @@ int ort_run_multi(void *handle, int n_inputs, const void **datas,
     const int64_t *sp = shapes;
     int ok = 1;
     for (int i = 0; i < n_inputs; i++) {
-        g->SessionGetInputName(h->session, (size_t)i, alloc, &owned[i]);
+        if (failed(g->SessionGetInputName(h->session, (size_t)i, alloc, &owned[i]), "SessionGetInputName")) {
+            ok = 0;
+            break;
+        }
         names[i] = owned[i];
         size_t n = 1;
         for (int d = 0; d < ndims[i]; d++) n *= (size_t)sp[d];
-        if (g->CreateTensorWithDataAsOrtValue(mem, (void *)datas[i],
-                                              n * shim_elem_size(elem_types[i]), sp,
-                                              (size_t)ndims[i], shim_type(elem_types[i]),
-                                              &vals[i])) ok = 0;
+        if (failed(g->CreateTensorWithDataAsOrtValue(mem, (void *)datas[i],
+                                                     n * shim_elem_size(elem_types[i]), sp,
+                                                     (size_t)ndims[i], shim_type(elem_types[i]),
+                                                     &vals[i]), "CreateTensorWithDataAsOrtValue")) ok = 0;
         sp += ndims[i];
     }
 
@@ -200,27 +211,27 @@ int ort_run_multi(void *handle, int n_inputs, const void **datas,
         OrtValue *out_t = NULL;
         OrtStatus *st = g->Run(h->session, NULL, names, (const OrtValue *const *)vals,
                                (size_t)n_inputs, (const char *const *)&h->out_name, 1, &out_t);
-        if (!st && out_t) {
+        if (!failed(st, "ort_run_multi") && out_t) {
             OrtTensorTypeAndShapeInfo *info = NULL;
-            g->GetTensorTypeAndShape(out_t, &info);
             size_t c = 0;
-            g->GetTensorShapeElementCount(info, &c);
             float *od = NULL;
-            g->GetTensorMutableData(out_t, (void **)&od);
-            count = (int)c;
-            if (count > max_out) count = max_out;
-            memcpy(output, od, (size_t)count * sizeof(float));
-            g->ReleaseTensorTypeAndShapeInfo(info);
+            if (!failed(g->GetTensorTypeAndShape(out_t, &info), "GetTensorTypeAndShape") && info) {
+                if (!failed(g->GetTensorShapeElementCount(info, &c), "GetTensorShapeElementCount") &&
+                    !failed(g->GetTensorMutableData(out_t, (void **)&od), "GetTensorMutableData") && od) {
+                    count = (int)c;
+                    if (count > max_out) count = max_out;
+                    memcpy(output, od, (size_t)count * sizeof(float));
+                }
+                g->ReleaseTensorTypeAndShapeInfo(info);
+            }
             g->ReleaseValue(out_t);
-        } else if (st) {
-            g->ReleaseStatus(st);
         }
     }
     for (int i = 0; i < n_inputs; i++) {
         if (vals[i]) g->ReleaseValue(vals[i]);
         // Input-name strings come from the ORT allocator; free them or every
         // request leaks a few strings.
-        if (owned[i]) g->AllocatorFree(alloc, owned[i]);
+        if (owned[i]) failed(g->AllocatorFree(alloc, owned[i]), "AllocatorFree");
     }
     if (mem) g->ReleaseMemoryInfo(mem);
     return count;
@@ -230,7 +241,7 @@ int ort_input_count(void *handle) {
     OrtHandle *h = (OrtHandle *)handle;
     if (!h || !g) return -1;
     size_t n = 0;
-    g->SessionGetInputCount(h->session, &n);
+    if (failed(g->SessionGetInputCount(h->session, &n), "SessionGetInputCount")) return -1;
     return (int)n;
 }
 
@@ -238,11 +249,12 @@ int ort_input_elem_type(void *handle, int i) {
     OrtHandle *h = (OrtHandle *)handle;
     if (!h || !g) return -1;
     OrtTypeInfo *ti = NULL;
-    if (g->SessionGetInputTypeInfo(h->session, (size_t)i, &ti) || !ti) return -1;
+    if (failed(g->SessionGetInputTypeInfo(h->session, (size_t)i, &ti), "SessionGetInputTypeInfo") || !ti) return -1;
     const OrtTensorTypeAndShapeInfo *tsi = NULL;
-    g->CastTypeInfoToTensorInfo(ti, &tsi);
     ONNXTensorElementDataType t = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
-    if (tsi) g->GetTensorElementType(tsi, &t);
+    if (!failed(g->CastTypeInfoToTensorInfo(ti, &tsi), "CastTypeInfoToTensorInfo") && tsi) {
+        failed(g->GetTensorElementType(tsi, &t), "GetTensorElementType");
+    }
     g->ReleaseTypeInfo(ti);
     switch (t) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: return 0;

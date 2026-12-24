@@ -13,7 +13,31 @@ import * as real from 'immich-accelerator:walkrs-real';
 export { Matcher, walk } from 'immich-accelerator:walkrs-real';
 
 const BATCH_SIZE = 1000;
+const STAT_CONCURRENCY = 64;
 const UTF16_SURROGATE_OR_ABOVE = /[\uD800-\uFFFF]/;
+
+// Bound concurrent fs.stat() calls so high-latency SMB mounts are not flooded
+// with a full batch of simultaneous RPCs.
+async function statBounded(paths) {
+    const results = new Array(paths.length);
+    let next = 0;
+    const workerCount = Math.min(STAT_CONCURRENCY, paths.length);
+    await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+            while (next < paths.length) {
+                const idx = next++;
+                const file = paths[idx];
+                try {
+                    const st = await fs.stat(file);
+                    results[idx] = { file, mtime: st.mtime.valueOf() };
+                } catch {
+                    results[idx] = null;
+                }
+            }
+        })
+    );
+    return results;
+}
 
 // Matches Immich's server/src/utils/ordered.ts compareUtf8 so diffLibrary()'s
 // requireAscending() check accepts the exact same ordering as walkOrdered().
@@ -55,16 +79,7 @@ export async function* walkOrdered(options) {
     let firstBatch = true;
     for (let i = 0; i < sorted.length; i += BATCH_SIZE) {
         const slice = sorted.slice(i, i + BATCH_SIZE);
-        const stats = await Promise.all(
-            slice.map(async (file) => {
-                try {
-                    const st = await fs.stat(file);
-                    return { file, mtime: st.mtime.valueOf() };
-                } catch {
-                    return null;
-                }
-            })
-        );
+        const stats = await statBounded(slice);
         const files = [];
         const modified = [];
         for (const item of stats) {

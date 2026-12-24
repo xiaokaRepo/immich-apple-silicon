@@ -249,6 +249,39 @@ await check('job_retry', async () => {
     return 'patched';
 });
 
+// --- External library scan (walkrs macOS shim) -----------------------------
+
+// @immich/walkrs <= 0.0.18 fails walkOrdered() on macOS subdirectories with
+// ENOTDIR (os error 20) via /dev/fd/<n>. Verify nested directories are walked.
+await check('walkrs', async () => {
+    const walkrs = await import('@immich/walkrs').catch(() => null);
+    if (!walkrs || typeof walkrs.walkOrdered !== 'function') {
+        return 'not present in this Immich version';
+    }
+    const scanRoot = path.join(work, 'walkrs-root');
+    const nested = path.join(scanRoot, '2026', 'sub');
+    fs.mkdirSync(nested, { recursive: true });
+    const file = path.join(nested, 'sample.jpg');
+    fs.copyFileSync(fixture('face.jpg'), file);
+    let found = 0;
+    const errs = [];
+    for await (const { files = [], modified = [], errors = [] } of walkrs.walkOrdered({
+        paths: [scanRoot],
+        exclusionPatterns: [],
+        includeHidden: false,
+        extensions: ['.jpg'],
+    })) {
+        errs.push(...errors);
+        for (let i = 0; i < files.length; i++) {
+            expect(Number.isFinite(modified[i]) && modified[i] > 0, `bad mtime for ${files[i]}`);
+            if (files[i] === file) found++;
+        }
+    }
+    expect(errs.length === 0, `walkOrdered errors: ${JSON.stringify(errs[0])}`);
+    expect(found === 1, `expected nested sample.jpg once, got ${found}`);
+    return 'nested walkOrdered ok';
+});
+
 fs.rmSync(work, { recursive: true, force: true });
 console.log('SELFTEST ' + JSON.stringify({ checks }));
 process.exit(0);

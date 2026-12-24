@@ -298,6 +298,8 @@ def run_selftest(server_dir: str | Path, node: str, env: dict, version: str) -> 
     skip = []
     if env.get("IMMICH_ACCEL_JOB_RETRY") == "0":
         skip.append("job_retry")
+    if env.get("IMMICH_ACCEL_WALKRS_SHIM") == "0":
+        skip.append("walkrs")
     checks: list[dict] = []
     inconclusive = ""
     # Its own temp dir, emptied each run, so a run killed at the timeout
