@@ -5,10 +5,24 @@ import Vision
 // VNRecognizeTextRequest (accurate, language correction), normalized 8-coord
 // boxes (TL,TR,BR,BL, Y from top), per-text scores. Fed raw image bytes like the
 // Python path (VNImageRequestHandler initWithData).
+// Configure Vision OCR languages once in one place.
+// Defaulting to CJK + English with automatic language detection avoids
+// Vision falling back to en-US only under launchd (which drops all Chinese text).
+// Override with IMMICH_ACCEL_OCR_LANGUAGES="zh-Hans,en-US" (comma-separated).
+func configureOCRLanguages(_ req: VNRecognizeTextRequest) {
+    let raw = ProcessInfo.processInfo.environment["IMMICH_ACCEL_OCR_LANGUAGES"]?
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+    req.recognitionLanguages = (raw?.isEmpty == false) ? raw! : ["zh-Hans", "zh-Hant", "en-US"]
+    req.automaticallyDetectsLanguage = true
+}
+
 func recognizeTextImmich(imageData: Data, minScore: Float, languageCorrection: Bool) -> [String: Any] {
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate
     req.usesLanguageCorrection = languageCorrection
+    configureOCRLanguages(req)
     let handler = VNImageRequestHandler(data: imageData, options: [:])
     try? handler.perform([req])
 

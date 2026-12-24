@@ -11,6 +11,7 @@ func runOCR(_ cg: CGImage) -> [OCRLine] {
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate
     req.usesLanguageCorrection = true
+    configureOCRLanguages(req)
     let handler = VNImageRequestHandler(cgImage: cg, options: [:])
     try? handler.perform([req])
     return (req.results ?? []).compactMap {

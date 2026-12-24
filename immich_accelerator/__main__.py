@@ -263,6 +263,12 @@ def _preload_worker_shims(env: dict) -> None:
     # Immich's source is untouched.
     _preload_node_shim(env, "job_retry_shim.js")
 
+    # walkrs macOS shim (immich-app/walkrs#96): walkOrdered() calls
+    # opendir("/dev/fd/<n>") on every subdirectory, which fails with ENOTDIR
+    # on macOS fdescfs and makes external library scans return 0 files.
+    # Rewrites walkOrdered() to walk() + UTF-8 sort + stat().mtime.valueOf().
+    _preload_node_shim(env, "walkrs_macos_shim.js")
+
 
 # The self-test (hooks/selftest.mjs) asks each shim whether it still reaches
 # the Immich code it exists for, by running Immich's own modules with the
